@@ -94,7 +94,9 @@ MAX_TOOL_CALLS = 12
 MAX_TOOL_CALLS_PER_ROUND = 3
 MAX_CONTENT = 262144
 CHAT_REQUEST_MAX_BYTES = 192000
-PENDING_SECRETS = {}
+PENDING_OPERATIONS = {}
+MAX_PENDING_PROPOSALS = 32
+PROPOSAL_TTL_SECONDS = 300
 SESSIONS = {}
 STATE_LOCK = RLock()
 import threading
@@ -794,56 +796,88 @@ def development_request(operation, args):
         "operation": operation, "args": args
     })
 
+def _validate_workspace_path(path):
+    if type(path) is not str or not path or len(path) > 512:
+        raise ValueError("Invalid workspace path")
+    if path.startswith("/") or "\\" in path or "\\x00" in path:
+        raise ValueError("Invalid workspace path")
+    parts = path.split("/")
+    if len(parts) > 16 or any(
+        not part or part in {".", ".."} or part.startswith(".") or len(part) > 128
+        for part in parts
+    ):
+        raise ValueError("Invalid workspace path")
+    return path
+
+
+def _store_pending_proposal(operation, args):
+    now = time.time()
+    with STATE_LOCK:
+        expired = [
+            proposal_id for proposal_id, item in PENDING_OPERATIONS.items()
+            if item.get("expires_at", 0) <= now and item.get("status") == "pending"
+        ]
+        for proposal_id in expired:
+            PENDING_OPERATIONS.pop(proposal_id, None)
+        if len(PENDING_OPERATIONS) >= MAX_PENDING_PROPOSALS:
+            raise RuntimeError("Too many pending development proposals")
+        proposal_id = str(uuid.uuid4())
+        PENDING_OPERATIONS[proposal_id] = {
+            "operation": operation,
+            "args": dict(args),
+            "created_at": now,
+            "expires_at": now + PROPOSAL_TTL_SECONDS,
+            "status": "pending",
+        }
+    return proposal_id
+
+
 def propose_file_change(args):
     if type(args) is not dict or set(args) != {"path", "content", "expected_sha256"}:
         raise ValueError("Invalid proposal arguments")
     path, content, expected = args["path"], args["content"], args["expected_sha256"]
-    if type(path) is not str or type(content) is not str:
-        raise ValueError("Path and content must be text")
-    if len(content.encode("utf-8")) > MAX_CONTENT:
+    _validate_workspace_path(path)
+    if type(content) is not str:
+        raise ValueError("File content must be text")
+    content_bytes = content.encode("utf-8")
+    if len(content_bytes) > MAX_CONTENT:
         raise ValueError("Proposed file exceeds 256 KiB")
     if expected is not None and (
         type(expected) is not str or len(expected) != 64 or
         any(c not in "0123456789abcdef" for c in expected)
     ):
         raise ValueError("Invalid expected SHA-256")
-    result = broker_call({
-        "action": "prepare_write", "path": path,
-        "content": content, "expected_sha256": expected
-    })
-    proposal_id = result["proposal_id"]
-    with STATE_LOCK:
-        PENDING_SECRETS[proposal_id] = result["approval_secret"]
+    content_sha256 = hashlib.sha256(content_bytes).hexdigest()
+    proposal_id = _store_pending_proposal(
+        "write_file",
+        {"path": path, "content": content, "expected_sha256": expected},
+    )
     return {
         "proposal_id": proposal_id,
-        "path": result["path"],
-        "content": result["content"],
-        "content_sha256": result["content_sha256"],
-        "expected_sha256": result["expected_sha256"],
-        "expires_in": result["expires_in"],
-        "status": "awaiting your approval"
+        "path": path,
+        "content": content,
+        "content_sha256": content_sha256,
+        "expected_sha256": expected,
+        "expires_in": PROPOSAL_TTL_SECONDS,
+        "status": "awaiting your approval",
     }
+
 
 def propose_directory(args):
     if type(args) is not dict or set(args) != {"path"}:
         raise ValueError("Invalid directory proposal arguments")
-    path = args["path"]
-    if type(path) is not str or not path or len(path) > 512 or "\\x00" in path:
-        raise ValueError("Invalid directory path")
-    result = broker_call({
-        "action": "prepare_create_directory",
-        "path": path
-    })
-    proposal_id = result["proposal_id"]
-    with STATE_LOCK:
-        PENDING_SECRETS[proposal_id] = result["approval_secret"]
+    path = _validate_workspace_path(args["path"])
+    proposal_id = _store_pending_proposal(
+        "create_directory", {"path": path}
+    )
     return {
         "type": "directory",
         "proposal_id": proposal_id,
-        "path": result["path"],
-        "expires_in": result["expires_in"],
-        "status": "awaiting your approval"
+        "path": path,
+        "expires_in": PROPOSAL_TTL_SECONDS,
+        "status": "awaiting your approval",
     }
+
 
 def prepare_intelligence_proposal(tool_name, args):
     """Stage a typed proposal in the existing approval system; never commit."""
@@ -2975,31 +3009,73 @@ class App(BaseHTTPRequestHandler):
                 if set(data) != {"proposal_id"} or type(data["proposal_id"]) is not str:
                     raise ValueError("Invalid proposal ID")
                 proposal_id = data["proposal_id"]
+                now = time.time()
                 with STATE_LOCK:
-                    secret = PENDING_SECRETS.get(proposal_id)
-                if not secret:
+                    pending = PENDING_OPERATIONS.get(proposal_id)
+                    if (
+                        not pending
+                        or pending.get("expires_at", 0) <= now
+                        or pending.get("status") != "pending"
+                    ):
+                        PENDING_OPERATIONS.pop(proposal_id, None)
+                        pending = None
+                    elif route == "/api/approve":
+                        pending["status"] = "executing"
+                    else:
+                        PENDING_OPERATIONS.pop(proposal_id, None)
+                if pending is None:
                     self.send(410, {"error":"Proposal expired or unavailable"})
                     return
-                action = "approve_write" if route == "/api/approve" else "reject_write"
+
                 hb = hub.get_hub()
                 card = hb.pop_card(proposal_id)
-                what = (card or {}).get("card", {}).get("path", "")
+                what = pending["args"].get("path", "")
+                if route == "/api/reject":
+                    hb.log("approval", "Change rejected", "info", str(what))
+                    self.send(200, {"ok":True,"rejected":True})
+                    return
+
+                operation = pending["operation"]
+                task_id = str(uuid.uuid4())
                 try:
                     result = broker_call({
-                        "action":action, "proposal_id":proposal_id,
-                        "approval_secret":secret
+                        "schema_version": 1,
+                        "task_id": task_id,
+                        "operation": operation,
+                        "args": pending["args"],
                     })
+                    if (
+                        type(result) is not dict
+                        or result.get("task_id") != task_id
+                        or result.get("operation") != operation
+                        or type(result.get("result")) is not dict
+                        or result["result"].get("path") != what
+                    ):
+                        raise RuntimeError("Broker returned an unverified operation result")
+                    operation_result = result["result"]
+                    if operation == "write_file":
+                        expected_hash = hashlib.sha256(
+                            pending["args"]["content"].encode("utf-8")
+                        ).hexdigest()
+                        if operation_result.get("sha256") != expected_hash:
+                            raise RuntimeError("Written file hash does not match the approved content")
+                    elif operation == "create_directory":
+                        if operation_result.get("created") is not True:
+                            raise RuntimeError("Directory creation was not confirmed")
+                    else:
+                        raise RuntimeError("Unsupported pending development operation")
                 except Exception as exc:
-                    hb.log("approval", "Approval could not be completed", "error", type(exc).__name__)
+                    with STATE_LOCK:
+                        current = PENDING_OPERATIONS.get(proposal_id)
+                        if current is not None:
+                            current["status"] = "failed"
+                    hb.log("approval", "Approved change could not be verified", "error", type(exc).__name__)
                     raise
+
                 with STATE_LOCK:
-                    PENDING_SECRETS.pop(proposal_id, None)
-                hb.log("approval", "Change approved and applied" if route == "/api/approve"
-                       else "Change rejected", "ok" if route == "/api/approve" else "info", str(what))
-                if route == "/api/approve":
-                    self.send(200, {"ok":True,"result":result})
-                else:
-                    self.send(200, {"ok":True,"rejected":True})
+                    PENDING_OPERATIONS.pop(proposal_id, None)
+                hb.log("approval", "Change approved and verified", "ok", str(what))
+                self.send(200, {"ok":True,"result":result})
                 return
 
             self.send(404, {"error":"Not found"})
