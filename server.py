@@ -799,7 +799,7 @@ def development_request(operation, args):
 def _validate_workspace_path(path):
     if type(path) is not str or not path or len(path) > 512:
         raise ValueError("Invalid workspace path")
-    if path.startswith("/") or "\\" in path or "\\x00" in path:
+    if path.startswith("/") or "\\" in path or "\x00" in path:
         raise ValueError("Invalid workspace path")
     parts = path.split("/")
     if len(parts) > 16 or any(
@@ -815,7 +815,7 @@ def _store_pending_proposal(operation, args):
     with STATE_LOCK:
         expired = [
             proposal_id for proposal_id, item in PENDING_OPERATIONS.items()
-            if item.get("expires_at", 0) <= now and item.get("status") == "pending"
+            if item.get("expires_at", 0) <= now
         ]
         for proposal_id in expired:
             PENDING_OPERATIONS.pop(proposal_id, None)
