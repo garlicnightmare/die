@@ -8,7 +8,7 @@ from .runtime import TestarossaRuntime
 class JarvisTestarossaAdapter:
     """Expose approved intelligence operations without bypassing JARVIS controls."""
 
-    def __init__(self, observer, memory_directory):
+    def __init__(self, observer, memory_directory, proposal_executor=None):
         if not callable(observer):
             raise ValueError("observer_must_be_callable")
 
@@ -18,6 +18,7 @@ class JarvisTestarossaAdapter:
         self._runtime = TestarossaRuntime(
             observer=observer,
             memory_directory=memory_root,
+            proposal_executor=proposal_executor,
         )
 
     def discover_tools(
@@ -64,6 +65,14 @@ class JarvisTestarossaAdapter:
             {},
             goal=goal,
             stage="jarvis_project_analysis",
+        )
+
+    def prepare_plan_step(
+        self, proposal, step_id, tool_name, arguments
+    ):
+        plan = self._runtime.validate_plan(proposal)
+        return self._runtime.prepare_plan_step(
+            plan, step_id, tool_name, arguments
         )
 
     def record_outcome(
@@ -119,6 +128,8 @@ class JarvisTestarossaAdapter:
         )
 
 
-def create_adapter(observer, memory_directory):
-    """Factory used by the host application to inject its authenticated observer."""
-    return JarvisTestarossaAdapter(observer, memory_directory)
+def create_adapter(observer, memory_directory, proposal_executor=None):
+    """Inject authenticated observation and proposal-only host capabilities."""
+    return JarvisTestarossaAdapter(
+        observer, memory_directory, proposal_executor=proposal_executor
+    )
