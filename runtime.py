@@ -28,6 +28,7 @@ class TestarossaRuntime:
         memory_directory,
         registry=None,
         executor=None,
+        proposal_executor=None,
     ):
         if not callable(observer) and executor is None:
             raise ValueError("observer_must_be_callable")
@@ -36,6 +37,9 @@ class TestarossaRuntime:
         self.discovery = ToolDiscovery(self.registry.tools)
         self.gateway = ToolGateway(tools=self.registry.tools)
         self.executor = executor or ReadOnlyToolExecutor(observer)
+        # This callback may only prepare a proposal for the host application's
+        # existing approval workflow. It must never commit a mutation.
+        self.proposal_executor = proposal_executor
 
         root = Path(memory_directory)
         self.skills = SkillLibrary(root / "skills")
@@ -191,6 +195,42 @@ class TestarossaRuntime:
             goal=plan.goal,
             stage=step.id,
         )
+
+    def prepare_plan_step(
+        self,
+        plan,
+        step_id,
+        tool_name,
+        arguments,
+    ):
+        """Prepare an approval-gated mutation proposal; never commit it.
+
+        The host callback is responsible for staging the proposal in the
+        existing broker/approval system. The actual write remains exclusively
+        behind that system's separate, authenticated approval endpoint.
+        """
+        if not isinstance(plan, Plan):
+            raise ValueError("validated_plan_required")
+        if type(step_id) is not str or type(tool_name) is not str:
+            raise ValueError("invalid_step_selection")
+        if type(arguments) is not dict:
+            raise ValueError("arguments_must_be_object")
+        step = next((item for item in plan.steps if item.id == step_id), None)
+        if step is None:
+            raise ValueError("plan_step_not_found")
+        tool = self.registry.get(tool_name)
+        if tool.capability != step.capability:
+            raise PermissionError("plan_tool_capability_mismatch")
+        if not step.requires_user_approval:
+            raise PermissionError("plan_step_not_approval_gated")
+        if tool.risk == "read" or not tool.approval_required:
+            raise PermissionError("plan_step_not_mutation_proposal")
+        if self.proposal_executor is None or not callable(self.proposal_executor):
+            raise RuntimeError("approval_proposal_executor_unavailable")
+        self.registry.validate_invocation(tool_name, arguments)
+        # This only creates a pending proposal. No approval boolean is
+        # synthesized here and no mutation executor is called.
+        return self.proposal_executor(tool_name, dict(arguments))
 
     def record_outcome(
         self,
