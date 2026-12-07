@@ -844,6 +844,21 @@ def propose_directory(args):
         "status": "awaiting your approval"
     }
 
+def prepare_intelligence_proposal(tool_name, args):
+    """Stage a typed proposal in the existing approval system; never commit."""
+    if tool_name == "propose_file_change":
+        return propose_file_change(args)
+    if tool_name == "propose_directory":
+        return propose_directory(args)
+    if tool_name == "testarossa_propose_blender_plan":
+        if type(args) is not dict or set(args) != {"plan"} or type(args["plan"]) is not dict:
+            raise ValueError("Invalid Blender plan proposal")
+        plan = dict(args["plan"])
+        plan["plan_id"] = str(uuid.uuid4())
+        return blender_approval_manager().prepare(plan)
+    raise PermissionError("Mutation proposal tool is not authorized")
+
+
 DEVELOPMENT_TOOLS = [
     {"type":"function","function":{
         "name":"start_screen_observation",
@@ -965,6 +980,15 @@ TESTAROSSA_TOOLS = [
             "proposal":{"type":"object"}
         },"required":["proposal"],"additionalProperties":False}}},
     {"type":"function","function":{
+        "name":"testarossa_prepare_plan_step",
+        "description":"Prepare one approval-gated mutation step from a validated plan. This only creates a pending proposal in the existing approval hub; it does not write files or execute Blender. The user must separately approve the resulting proposal.",
+        "parameters":{"type":"object","properties":{
+            "proposal":{"type":"object"},
+            "step_id":{"type":"string"},
+            "tool_name":{"type":"string"},
+            "arguments":{"type":"object"}
+        },"required":["proposal","step_id","tool_name","arguments"],"additionalProperties":False}}},
+    {"type":"function","function":{
         "name":"testarossa_analyze_scene",
         "description":"Read and analyze the active Blender scene through the authenticated read-only observer.",
         "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":False}}},
@@ -1054,6 +1078,16 @@ def testarossa_dispatch(name, args):
             raise ValueError("Invalid plan proposal")
         return adapter.validate_plan(args["proposal"])
 
+    if name == "testarossa_prepare_plan_step":
+        expected = {"proposal", "step_id", "tool_name", "arguments"}
+        if set(args) != expected or type(args["proposal"]) is not dict or type(args["arguments"]) is not dict:
+            raise ValueError("Invalid plan-step proposal arguments")
+        if any(type(args[key]) is not str or not args[key].strip() for key in ("step_id", "tool_name")):
+            raise ValueError("Invalid plan-step selection")
+        return adapter.prepare_plan_step(
+            args["proposal"], args["step_id"], args["tool_name"], args["arguments"]
+        )
+
     if name == "testarossa_analyze_scene":
         if args:
             raise ValueError("This tool accepts no arguments")
@@ -1106,7 +1140,8 @@ def testarossa_adapter():
     if _TESTAROSSA_ADAPTER is None:
         _TESTAROSSA_ADAPTER = create_adapter(
             observer=inspect_computer,
-            memory_directory=(__import__("os").environ.get("TESTAROSSA_DATA_DIR") or "/var/lib/jarvis-baby/testarossa-imperial-arc")
+            memory_directory=(__import__("os").environ.get("TESTAROSSA_DATA_DIR") or "/var/lib/jarvis-baby/testarossa-imperial-arc"),
+            proposal_executor=prepare_intelligence_proposal,
         )
     return _TESTAROSSA_ADAPTER
 
@@ -1548,8 +1583,9 @@ def chat_with_development_tools(messages, browser=None, emit=None):
                 }
             elif name in {tool["function"]["name"] for tool in TESTAROSSA_TOOLS}:
                 dispatched = testarossa_dispatch(name, args)
-                if name == "testarossa_propose_blender_plan":
-                    proposals.append(dispatched)
+                if name in {"testarossa_propose_blender_plan", "testarossa_prepare_plan_step"}:
+                    if type(dispatched) is dict:
+                        proposals.append(dispatched)
                 response = {
                     "ok": True,
                     "result": dispatched
