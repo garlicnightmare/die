@@ -151,6 +151,61 @@ class RuntimeTests(unittest.TestCase):
                 {"path": "x", "content": "y", "expected_sha256": "0" * 64},
             )
 
+    def test_approved_plan_step_only_stages_pending_proposal(self):
+        proposal = {
+            "goal": "Prepare a workspace change",
+            "steps": [{
+                "id": "write",
+                "title": "Prepare file change",
+                "description": "Stage a change for user review",
+                "capability": "workspace.write",
+                "depends_on": [],
+                "verification": "Approve the pending file proposal",
+                "requires_user_approval": True,
+            }],
+        }
+        staged = []
+        runtime = TestarossaRuntime(
+            observer=lambda operation: {},
+            memory_directory=self.temp.name,
+            executor=self.executor,
+            proposal_executor=lambda name, args: staged.append((name, args)) or {
+                "proposal_id": "pending-123",
+                "status": "awaiting your approval",
+            },
+        )
+        plan = runtime.validate_plan(proposal)
+        result = runtime.prepare_plan_step(
+            plan, "write", "propose_file_change",
+            {"path": "x.py", "content": "x = 1", "expected_sha256": None},
+        )
+        self.assertEqual(result["status"], "awaiting your approval")
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0][0], "propose_file_change")
+        self.assertEqual(self.executor.calls, [])
+
+    def test_approved_plan_step_requires_proposal_executor(self):
+        proposal = {
+            "goal": "Prepare a workspace change",
+            "steps": [{
+                "id": "write",
+                "title": "Prepare file change",
+                "description": "Stage a change for user review",
+                "capability": "workspace.write",
+                "depends_on": [],
+                "verification": "Approve the pending file proposal",
+                "requires_user_approval": True,
+            }],
+        }
+        plan = self.runtime.validate_plan(proposal)
+        with self.assertRaisesRegex(
+            RuntimeError, "approval_proposal_executor_unavailable"
+        ):
+            self.runtime.prepare_plan_step(
+                plan, "write", "propose_file_change",
+                {"path": "x.py", "content": "x", "expected_sha256": None},
+            )
+
     def test_custom_registry_is_used_by_gateway(self):
         custom = Registry([TOOLS[0]])
         runtime = TestarossaRuntime(
